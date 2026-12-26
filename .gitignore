@@ -1,0 +1,23 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+.vite/
+
+# Test outputs
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Raw courseware safety guard (never commit raw sourceware)
+*.ppt
+*.pptx
+*.pdf
+*.docx
+*.m4a
+*.doc
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.local
