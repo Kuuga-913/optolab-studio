@@ -748,8 +748,9 @@
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
-    padding: 1rem;
-    overflow: auto;
+    padding: 0;
+    overflow: hidden;
+    position: relative;
   }
 
   .graph-svg {

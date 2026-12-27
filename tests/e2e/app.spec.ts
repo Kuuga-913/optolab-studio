@@ -302,4 +302,76 @@ test.describe('OptoLab Studio E2E Verification (SPEC §5 & §7)', () => {
     }
     expect(content).toMatch(/\\\(.*\\\)|\\\[.*\\\]/);
   });
+
+  test('f) Knowledge Graph supports mouse wheel zoom, left-button drag panning, and clean node click', async ({
+    page,
+  }) => {
+    await page.getByTestId('tab-btn-graph').click();
+    await expect(page.getByTestId('knowledge-graph-panel')).toBeVisible();
+    const viewport = page.getByTestId('graph-viewport');
+    const transformGroup = page.getByTestId('graph-transform-group');
+    await expect(viewport).toBeVisible();
+    await expect(transformGroup).toBeVisible();
+
+    const parseTransform = async () => {
+      const t = (await transformGroup.getAttribute('transform')) ?? '';
+      const m = t.match(/translate\(([-\d.eE]+),\s*([-\d.eE]+)\)\s*scale\(([-\d.eE]+)\)/);
+      expect(m, `Unexpected transform format: ${t}`).not.toBeNull();
+      return { x: Number(m![1]), y: Number(m![2]), scale: Number(m![3]) };
+    };
+
+    const parseZoomPct = async () => {
+      const txt = await page.getByTestId('graph-zoom-value').innerText();
+      return Number(txt.replace('%', '').trim());
+    };
+
+    const box = await viewport.boundingBox();
+    expect(box).not.toBeNull();
+    const cx = box!.x + box!.width / 2;
+    const cy = box!.y + box!.height / 2;
+
+    // Wheel zoom in
+    await page.mouse.move(cx, cy);
+    await page.mouse.wheel(0, -240);
+    await expect.poll(parseZoomPct).toBeGreaterThan(100);
+    const zoomedIn = await parseTransform();
+    expect(zoomedIn.scale).toBeGreaterThan(1);
+
+    // Wheel zoom out
+    await page.mouse.wheel(0, 480);
+    await expect.poll(async () => (await parseTransform()).scale).toBeLessThan(zoomedIn.scale);
+
+    // Left-button drag panning (start over a node/viewport to verify click suppression!)
+    const firstNode = page.locator('[data-testid^="graph-node-"]').first();
+    const nodeBox = await firstNode.boundingBox();
+    expect(nodeBox).not.toBeNull();
+    const beforeDrag = await parseTransform();
+    await page.mouse.move(nodeBox!.x + nodeBox!.width / 2, nodeBox!.y + nodeBox!.height / 2);
+    await page.mouse.down({ button: 'left' });
+    await page.mouse.move(nodeBox!.x + nodeBox!.width / 2 + 120, nodeBox!.y + nodeBox!.height / 2 + 75, {
+      steps: 6,
+    });
+    await page.mouse.up({ button: 'left' });
+
+    const afterDrag = await parseTransform();
+    expect(Math.abs(afterDrag.x - beforeDrag.x)).toBeGreaterThan(80);
+    expect(Math.abs(afterDrag.y - beforeDrag.y)).toBeGreaterThan(45);
+    // Still on knowledge graph (drag did NOT trigger node click)
+    await expect(page.getByTestId('knowledge-graph-panel')).toBeVisible();
+
+    // Fit view button changes transform cleanly
+    await page.getByTestId('graph-zoom-fit').click();
+    await expect.poll(async () => (await parseTransform()).scale).not.toBe(afterDrag.scale);
+
+    // Reset view returns to 100% and translate(0, 0)
+    await page.getByTestId('graph-zoom-reset').click();
+    await expect.poll(parseZoomPct).toBe(100);
+    const resetState = await parseTransform();
+    expect(resetState.x).toBe(0);
+    expect(resetState.y).toBe(0);
+
+    // Clean click on a node jumps to KP detail view
+    await firstNode.click();
+    await expect(page.locator('[data-testid^="kp-card-"]').first()).toBeVisible();
+  });
 });

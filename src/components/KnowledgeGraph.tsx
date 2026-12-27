@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { GitBranch, ZoomIn, ZoomOut, RotateCcw, Sparkles, CheckCircle2, AlertTriangle } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { GitBranch, ZoomIn, ZoomOut, RotateCcw, Maximize2, Sparkles, CheckCircle2, AlertTriangle } from 'lucide-react';
 import type { ChapterMeta, KnowledgePoint, SubjectId } from '../types/curriculum';
 
 export interface KnowledgeGraphProps {
@@ -27,6 +27,17 @@ const COL_GAP = 64;
 const ROW_GAP = 24;
 const PAD_X = 36;
 const PAD_Y = 36;
+const MIN_ZOOM = 0.35;
+const MAX_ZOOM = 2.5;
+const DRAG_THRESHOLD = 4;
+
+interface ViewState {
+  zoom: number;
+  x: number;
+  y: number;
+}
+
+const clampZoom = (z: number) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(4))));
 
 export const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
   subject,
@@ -40,7 +51,14 @@ export const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
 }) => {
   const [chapterFilter, setChapterFilter] = useState<string>(initialChapterFilter);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [zoom, setZoom] = useState<number>(1);
+  const [view, setView] = useState<ViewState>({ zoom: 1, x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const hasDraggedRef = useRef<boolean>(false);
+  const suppressNextClickRef = useRef<boolean>(false);
+  const suppressTimerRef = useRef<number | null>(null);
 
   const effectiveFilter = useMemo(() => {
     if (chapterFilter === 'all') return 'all';
@@ -197,6 +215,150 @@ export const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
 
   const hoveredKp = hoveredId ? layout.nodeMap.get(hoveredId)?.kp ?? null : null;
 
+  // Reset viewport when switching subject or chapter filter
+  useEffect(() => {
+    setView({ zoom: 1, x: 0, y: 0 });
+  }, [subject, effectiveFilter]);
+
+  // Clean up any active drag listeners / click-suppress timer on unmount
+  useEffect(() => {
+    return () => {
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+        suppressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Native wheel zoom centered at cursor (must be non-passive to prevent page scrolling)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (layout.nodes.length === 0) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = Math.exp(-Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 200) * 0.0014);
+      setView((prev) => {
+        const nextZoom = clampZoom(prev.zoom * factor);
+        if (Math.abs(nextZoom - prev.zoom) < 1e-6) return prev;
+        const ratio = nextZoom / prev.zoom;
+        return {
+          zoom: nextZoom,
+          x: mx - (mx - prev.x) * ratio,
+          y: my - (my - prev.y) * ratio,
+        };
+      });
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+    };
+  }, [layout.nodes.length]);
+
+  const handleMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || layout.nodes.length === 0) return;
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const originX = view.x;
+      const originY = view.y;
+      hasDraggedRef.current = false;
+
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        const dx = moveEvent.clientX - startX;
+        const dy = moveEvent.clientY - startY;
+        if (!hasDraggedRef.current && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+          hasDraggedRef.current = true;
+          setIsDragging(true);
+        }
+        if (hasDraggedRef.current) {
+          setView((prev) => ({
+            ...prev,
+            x: originX + dx,
+            y: originY + dy,
+          }));
+        }
+      };
+
+      const finishDrag = () => {
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', finishDrag);
+        dragCleanupRef.current = null;
+        if (hasDraggedRef.current) {
+          suppressNextClickRef.current = true;
+          hasDraggedRef.current = false;
+          setIsDragging(false);
+          if (suppressTimerRef.current !== null) {
+            window.clearTimeout(suppressTimerRef.current);
+          }
+          suppressTimerRef.current = window.setTimeout(() => {
+            suppressNextClickRef.current = false;
+            suppressTimerRef.current = null;
+          }, 0);
+        }
+      };
+
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', finishDrag);
+      dragCleanupRef.current = () => {
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', finishDrag);
+        setIsDragging(false);
+      };
+    },
+    [layout.nodes.length, view.x, view.y],
+  );
+
+  const zoomAtCenter = useCallback((delta: number) => {
+    const el = viewportRef.current;
+    const rect = el?.getBoundingClientRect();
+    const cx = rect ? rect.width / 2 : 0;
+    const cy = rect ? rect.height / 2 : 0;
+    setView((prev) => {
+      const nextZoom = clampZoom(prev.zoom + delta);
+      if (Math.abs(nextZoom - prev.zoom) < 1e-6) return prev;
+      if (!rect) return { ...prev, zoom: nextZoom };
+      const ratio = nextZoom / prev.zoom;
+      return {
+        zoom: nextZoom,
+        x: cx - (cx - prev.x) * ratio,
+        y: cy - (cy - prev.y) * ratio,
+      };
+    });
+  }, []);
+
+  const handleFitView = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el || layout.nodes.length === 0) return;
+    const rect = el.getBoundingClientRect();
+    const availW = Math.max(100, rect.width - 32);
+    const availH = Math.max(100, rect.height - 32);
+    const fitZoom = clampZoom(Math.min(availW / layout.width, availH / layout.height));
+    setView({
+      zoom: fitZoom,
+      x: (rect.width - layout.width * fitZoom) / 2,
+      y: (rect.height - layout.height * fitZoom) / 2,
+    });
+  }, [layout.height, layout.nodes.length, layout.width]);
+
+  const handleResetView = useCallback(() => {
+    setView({ zoom: 1, x: 0, y: 0 });
+  }, []);
+
   const getNodeStatus = (kp: KnowledgePoint) => {
     const hasMistake = kp.linkedExerciseIds.some((exId) => mistakeSet.has(exId));
     const isCompleted = completedSet.has(kp.id);
@@ -235,7 +397,7 @@ export const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
             <span>{subject === 'laser' ? '激光原理' : '光学薄膜'} 知识图谱 (DAG)</span>
           </div>
           <p className="text-muted" style={{ fontSize: '0.82rem', marginTop: '0.25rem' }}>
-            点击任意节点可直接跳转至对应知识点与公式推导；悬停节点高亮前置依赖与关联知识链。
+            滚轮缩放 · 左键拖拽平移 · 点击节点直达对应知识点与公式推导；悬停节点高亮前置依赖与关联知识链。
           </p>
         </div>
 
@@ -259,28 +421,48 @@ export const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
           <div className="segmented-group">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
+              onClick={() => zoomAtCenter(-0.15)}
               className="segmented-btn"
               title="缩小"
+              aria-label="缩小图谱"
+              data-testid="graph-zoom-out"
             >
               <ZoomOut size={15} />
             </button>
-            <span className="mono" style={{ padding: '0 0.5rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-              {Math.round(zoom * 100)}%
+            <span
+              className="mono"
+              style={{ padding: '0 0.5rem', fontSize: '0.78rem', color: 'var(--text-secondary)', minWidth: '48px', textAlign: 'center' }}
+              data-testid="graph-zoom-value"
+            >
+              {Math.round(view.zoom * 100)}%
             </span>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(1.5, Number((z + 0.15).toFixed(2))))}
+              onClick={() => zoomAtCenter(0.15)}
               className="segmented-btn"
               title="放大"
+              aria-label="放大图谱"
+              data-testid="graph-zoom-in"
             >
               <ZoomIn size={15} />
             </button>
             <button
               type="button"
-              onClick={() => setZoom(1)}
+              onClick={handleFitView}
               className="segmented-btn"
-              title="重置缩放"
+              title="适应全图"
+              aria-label="适应全图"
+              data-testid="graph-zoom-fit"
+            >
+              <Maximize2 size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={handleResetView}
+              className="segmented-btn"
+              title="重置视角"
+              aria-label="重置视角"
+              data-testid="graph-zoom-reset"
             >
               <RotateCcw size={14} />
             </button>
@@ -315,147 +497,204 @@ export const KnowledgeGraph: React.FC<KnowledgeGraphProps> = ({
       </div>
 
       {/* SVG Canvas */}
-      <div className="graph-container" style={{ maxHeight: '62vh', background: '#090f1d' }}>
+      <div
+        ref={viewportRef}
+        className="graph-container"
+        data-testid="graph-viewport"
+        onMouseDown={handleMouseDown}
+        onDragStart={(e) => e.preventDefault()}
+        style={{
+          height: '62vh',
+          minHeight: '440px',
+          overflow: 'hidden',
+          position: 'relative',
+          background: '#090f1d',
+          cursor: layout.nodes.length === 0 ? 'default' : isDragging ? 'grabbing' : 'grab',
+          touchAction: 'none',
+          userSelect: 'none',
+        }}
+      >
         {layout.nodes.length === 0 ? (
           <div className="text-muted" style={{ padding: '2.5rem', textAlign: 'center', fontSize: '0.9rem' }}>
             当前筛选条件下暂无知识点。
           </div>
         ) : (
-          <svg
-            width={Math.round(layout.width * zoom)}
-            height={Math.round(layout.height * zoom)}
-            viewBox={`0 0 ${layout.width} ${layout.height}`}
-            style={{ display: 'block', userSelect: 'none' }}
-          >
-            <defs>
-              <marker id="kg-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-                <path d="M 0 1 L 7 4 L 0 7 z" fill="#22d3ee" />
-              </marker>
-              <marker id="kg-arrow-dim" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-                <path d="M 0 1 L 7 4 L 0 7 z" fill="#334155" />
-              </marker>
-            </defs>
-
-            {layout.relatedEdges.map((edge) => {
-              const isFocused =
-                !highlightedIds ||
-                (highlightedIds.has(edge.from.kp.id) &&
-                  highlightedIds.has(edge.to.kp.id) &&
-                  (edge.from.kp.id === hoveredId || edge.to.kp.id === hoveredId));
-              return (
-                <path
-                  key={edge.key}
-                  d={makeCurvePath(edge.from, edge.to)}
-                  fill="none"
-                  stroke={isFocused ? '#a78bfa' : '#1e293b'}
-                  strokeWidth={isFocused ? 1.8 : 1}
-                  strokeDasharray="5 4"
-                  opacity={highlightedIds ? (isFocused ? 0.95 : 0.25) : 0.55}
-                />
-              );
-            })}
-
-            {layout.prereqEdges.map((edge) => {
-              const isFocused =
-                !highlightedIds ||
-                (highlightedIds.has(edge.from.kp.id) &&
-                  highlightedIds.has(edge.to.kp.id) &&
-                  (edge.from.kp.id === hoveredId || edge.to.kp.id === hoveredId));
-              return (
-                <path
-                  key={edge.key}
-                  d={makeCurvePath(edge.from, edge.to)}
-                  fill="none"
-                  stroke={isFocused ? '#22d3ee' : '#334155'}
-                  strokeWidth={isFocused ? 2.2 : 1.3}
-                  markerEnd={isFocused ? 'url(#kg-arrow)' : 'url(#kg-arrow-dim)'}
-                  opacity={highlightedIds ? (isFocused ? 1 : 0.22) : 0.8}
-                />
-              );
-            })}
-
-            {layout.nodes.map((node) => {
-              const { kp, x, y } = node;
-              const status = getNodeStatus(kp);
-              const isActive = kp.id === activeKpId;
-              const isDimmed = highlightedIds !== null && !highlightedIds.has(kp.id);
-
-              let fill = '#0f172a';
-              let stroke = '#475569';
-              if (status === 'completed') {
-                fill = '#064e3b';
-                stroke = '#10b981';
-              } else if (status === 'mistake') {
-                fill = '#451a03';
-                stroke = '#f59e0b';
-              }
-
-              const chCode = chapterCodeMap.get(kp.chapterId) ?? kp.chapterId;
-              const titleText = kp.title.length > 16 ? `${kp.title.slice(0, 15)}…` : kp.title;
-
-              return (
-                <g
-                  key={kp.id}
-                  transform={`translate(${x}, ${y})`}
-                  onClick={() => onSelectKp(kp.id)}
-                  onMouseEnter={() => setHoveredId(kp.id)}
-                  onMouseLeave={() => setHoveredId(null)}
-                  style={{ cursor: 'pointer', transition: 'opacity 150ms ease' }}
-                  opacity={isDimmed ? 0.25 : 1}
-                  data-testid={`graph-node-${kp.id}`}
+          <>
+            <svg
+              width="100%"
+              height="100%"
+              style={{ display: 'block', userSelect: 'none' }}
+            >
+              <defs>
+                <pattern
+                  id="kg-dot-grid"
+                  width="24"
+                  height="24"
+                  patternUnits="userSpaceOnUse"
+                  patternTransform={`translate(${view.x}, ${view.y}) scale(${view.zoom})`}
                 >
-                  {kp.isCrashHighYield && (
-                    <rect
-                      x={-3}
-                      y={-3}
-                      width={NODE_W + 6}
-                      height={NODE_H + 6}
-                      rx={13}
+                  <circle cx="1.5" cy="1.5" r="1" fill="#1e293b" />
+                </pattern>
+                <marker id="kg-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                  <path d="M 0 1 L 7 4 L 0 7 z" fill="#22d3ee" />
+                </marker>
+                <marker id="kg-arrow-dim" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                  <path d="M 0 1 L 7 4 L 0 7 z" fill="#334155" />
+                </marker>
+              </defs>
+
+              <rect width="100%" height="100%" fill="url(#kg-dot-grid)" />
+
+              <g
+                data-testid="graph-transform-group"
+                transform={`translate(${view.x}, ${view.y}) scale(${view.zoom})`}
+              >
+                {layout.relatedEdges.map((edge) => {
+                  const isFocused =
+                    !highlightedIds ||
+                    (highlightedIds.has(edge.from.kp.id) &&
+                      highlightedIds.has(edge.to.kp.id) &&
+                      (edge.from.kp.id === hoveredId || edge.to.kp.id === hoveredId));
+                  return (
+                    <path
+                      key={edge.key}
+                      d={makeCurvePath(edge.from, edge.to)}
                       fill="none"
-                      stroke="#eab308"
-                      strokeWidth={2}
-                      opacity={0.92}
+                      stroke={isFocused ? '#a78bfa' : '#1e293b'}
+                      strokeWidth={isFocused ? 1.8 : 1}
+                      strokeDasharray="5 4"
+                      opacity={highlightedIds ? (isFocused ? 0.95 : 0.25) : 0.55}
                     />
-                  )}
+                  );
+                })}
 
-                  {isActive && (
-                    <rect
-                      x={-6}
-                      y={-6}
-                      width={NODE_W + 12}
-                      height={NODE_H + 12}
-                      rx={15}
+                {layout.prereqEdges.map((edge) => {
+                  const isFocused =
+                    !highlightedIds ||
+                    (highlightedIds.has(edge.from.kp.id) &&
+                      highlightedIds.has(edge.to.kp.id) &&
+                      (edge.from.kp.id === hoveredId || edge.to.kp.id === hoveredId));
+                  return (
+                    <path
+                      key={edge.key}
+                      d={makeCurvePath(edge.from, edge.to)}
                       fill="none"
-                      stroke="#38bdf8"
-                      strokeWidth={2}
-                      strokeDasharray="4 3"
+                      stroke={isFocused ? '#22d3ee' : '#334155'}
+                      strokeWidth={isFocused ? 2.2 : 1.3}
+                      markerEnd={isFocused ? 'url(#kg-arrow)' : 'url(#kg-arrow-dim)'}
+                      opacity={highlightedIds ? (isFocused ? 1 : 0.22) : 0.8}
                     />
-                  )}
+                  );
+                })}
 
-                  <rect width={NODE_W} height={NODE_H} rx={10} fill={fill} stroke={stroke} strokeWidth={1.75} />
+                {layout.nodes.map((node) => {
+                  const { kp, x, y } = node;
+                  const status = getNodeStatus(kp);
+                  const isActive = kp.id === activeKpId;
+                  const isDimmed = highlightedIds !== null && !highlightedIds.has(kp.id);
 
-                  <text
-                    x={12}
-                    y={21}
-                    fontSize={10.5}
-                    fontWeight={600}
-                    fill={kp.isCrashHighYield ? '#fde047' : '#94a3b8'}
-                  >
-                    {chCode} · 权重 {kp.crashWeight}
-                  </text>
+                  let fill = '#0f172a';
+                  let stroke = '#475569';
+                  if (status === 'completed') {
+                    fill = '#064e3b';
+                    stroke = '#10b981';
+                  } else if (status === 'mistake') {
+                    fill = '#451a03';
+                    stroke = '#f59e0b';
+                  }
 
-                  <text x={12} y={43} fontSize={13} fontWeight={600} fill="#f1f5f9">
-                    {titleText}
-                  </text>
+                  const chCode = chapterCodeMap.get(kp.chapterId) ?? kp.chapterId;
+                  const titleText = kp.title.length > 16 ? `${kp.title.slice(0, 15)}…` : kp.title;
 
-                  <text x={12} y={59} fontSize={10} fill="#94a3b8">
-                    {kp.formulas.length} 公式 · {kp.linkedExerciseIds.length} 练习
-                    {status === 'completed' ? ' · ✓已掌握' : status === 'mistake' ? ' · !有错题' : ''}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
+                  return (
+                    <g
+                      key={kp.id}
+                      transform={`translate(${x}, ${y})`}
+                      onClick={() => {
+                        if (suppressNextClickRef.current) {
+                          suppressNextClickRef.current = false;
+                          return;
+                        }
+                        onSelectKp(kp.id);
+                      }}
+                      onMouseEnter={() => setHoveredId(kp.id)}
+                      onMouseLeave={() => setHoveredId(null)}
+                      style={{ cursor: isDragging ? 'grabbing' : 'pointer', transition: 'opacity 150ms ease' }}
+                      opacity={isDimmed ? 0.25 : 1}
+                      data-testid={`graph-node-${kp.id}`}
+                    >
+                      {kp.isCrashHighYield && (
+                        <rect
+                          x={-3}
+                          y={-3}
+                          width={NODE_W + 6}
+                          height={NODE_H + 6}
+                          rx={13}
+                          fill="none"
+                          stroke="#eab308"
+                          strokeWidth={2}
+                          opacity={0.92}
+                        />
+                      )}
+
+                      {isActive && (
+                        <rect
+                          x={-6}
+                          y={-6}
+                          width={NODE_W + 12}
+                          height={NODE_H + 12}
+                          rx={15}
+                          fill="none"
+                          stroke="#38bdf8"
+                          strokeWidth={2}
+                          strokeDasharray="4 3"
+                        />
+                      )}
+
+                      <rect width={NODE_W} height={NODE_H} rx={10} fill={fill} stroke={stroke} strokeWidth={1.75} />
+
+                      <text
+                        x={12}
+                        y={21}
+                        fontSize={10.5}
+                        fontWeight={600}
+                        fill={kp.isCrashHighYield ? '#fde047' : '#94a3b8'}
+                      >
+                        {chCode} · 权重 {kp.crashWeight}
+                      </text>
+
+                      <text x={12} y={43} fontSize={13} fontWeight={600} fill="#f1f5f9">
+                        {titleText}
+                      </text>
+
+                      <text x={12} y={59} fontSize={10} fill="#94a3b8">
+                        {kp.formulas.length} 公式 · {kp.linkedExerciseIds.length} 练习
+                        {status === 'completed' ? ' · ✓已掌握' : status === 'mistake' ? ' · !有错题' : ''}
+                      </text>
+                    </g>
+                  );
+                })}
+              </g>
+            </svg>
+
+            <div
+              style={{
+                position: 'absolute',
+                left: '12px',
+                bottom: '10px',
+                padding: '0.28rem 0.65rem',
+                borderRadius: '999px',
+                background: 'rgba(15, 23, 42, 0.82)',
+                border: '1px solid rgba(71, 85, 105, 0.55)',
+                color: '#cbd5e1',
+                fontSize: '0.74rem',
+                pointerEvents: 'none',
+                backdropFilter: 'blur(4px)',
+              }}
+            >
+              滚轮缩放 · 左键拖拽平移 · 点击节点直达详情
+            </div>
+          </>
         )}
       </div>
 
